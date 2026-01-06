@@ -1,20 +1,16 @@
+import os
 import cv2
 import torch
 import numpy as np
 import logging
 import gradio as gr
 from PIL import Image
-import ngrok  # pip install ngrok
-
-# ------------------ YOUR AUTHTOKEN ------------------
-# Get it from: https://dashboard.ngrok.com/get-started/your-authtoken
-NGROK_AUTHTOKEN = "33xxexsymaGWqjPUBCFfbP9Vv1J_4Jnu5AsEhGqv8xkgu4gm7"   # ← Replace this!
 
 # Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Full waste type mapping
+# Full waste type mapping (exactly as you provided)
 WASTE_TYPE_MAP = {
     'person': ('Person', 'Not Waste', 'None'),
     'bicycle': ('Bicycle', 'Not Waste', 'None'),
@@ -101,31 +97,34 @@ WASTE_TYPE_MAP = {
 # Global model
 model = None
 
-def load_yolo_model(model_name='yolov5n'):
+def load_yolo_model():
     global model
     try:
-        model = torch.hub.load('ultralytics/yolov5', model_name, pretrained=True, trust_repo=True)
+        model = torch.hub.load('ultralytics/yolov5', 'yolov5s', pretrained=True, trust_repo=True)
         model.conf = 0.5
         model.iou = 0.45
-        logger.info("YOLOv5 model %s loaded successfully", model_name)
+        logger.info("YOLOv5s model loaded successfully")
     except Exception as e:
-        logger.error(f"Failed to load YOLOv5 model: {e}")
+        logger.error(f"Failed to load YOLOv5s: {e}")
+        model = None
 
 def detect_and_classify(frame):
-    if model is None:
+    if model is None or frame is None:
         return []
     try:
-        results = model(frame, size=320)
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = model(frame_rgb, size=640)  # Better accuracy with 640
         detections = results.xyxy[0].cpu().numpy()
+        
         output = []
         for det in detections:
             x1, y1, x2, y2, conf, cls = det
-            class_name = model.names[int(cls)].lower()
+            class_name = model.names[int(cls)]
             if class_name in WASTE_TYPE_MAP and conf > 0.5:
                 waste_name, waste_type, disposal = WASTE_TYPE_MAP[class_name]
                 if waste_type != 'Not Waste':
-                    output.append((waste_name, waste_type, disposal, conf,
-                                   (int(x1), int(y1), int(x2), int(y2))))
+                    box = (int(x1), int(y1), int(x2), int(y2))
+                    output.append((waste_name, waste_type, disposal, conf, box))
         return output
     except Exception as e:
         logger.error(f"Detection error: {e}")
@@ -133,66 +132,78 @@ def detect_and_classify(frame):
 
 def draw_bounding_box(frame, waste_name, waste_type, disposal, confidence, box_coords):
     x1, y1, x2, y2 = box_coords
-    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+    
     label = f"{waste_name} ({waste_type}): {disposal} ({confidence:.2f})"
-    cv2.putText(frame, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+    label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)
+    cv2.rectangle(frame, (x1, y1 - label_size[1] - 10), (x1 + label_size[0], y1), (0, 255, 0), -1)
+    cv2.putText(frame, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 2)
+    
     return frame
 
-def process_frame(frame):
-    if model is None or frame is None:
-        return frame
-    if isinstance(frame, Image.Image):
-        frame = np.array(frame)
-    annotated = frame.copy()
+def process_frame(img_pil):
+    if img_pil is None:
+        return img_pil
+    
+    # Convert PIL to OpenCV format
+    frame = np.array(img_pil)
+    frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+    
     detections = detect_and_classify(frame)
+    
     for waste_name, waste_type, disposal, conf, box in detections:
-        annotated = draw_bounding_box(annotated, waste_name, waste_type, disposal, conf, box)
-    return annotated
+        frame = draw_bounding_box(frame, waste_name, waste_type, disposal, conf, box)
+    
+    # Convert back to PIL for Gradio
+    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(frame)
 
-# Load model
-logger.info("Loading YOLOv5 model...")
-load_yolo_model('yolov5n')
+# Load model at startup
+logger.info("Loading YOLOv5s model...")
+load_yolo_model()
 
-# Clean, minimal CSS
-style_html = """
-<style>
-    body, html { height: 100%; margin: 0; padding: 0; }
-    .gradio-container { max-width: 100% !important; margin: 0 !important; padding: 0 !important; background: black; }
-    footer { display: none !important; }
-</style>
+# Clean dark full-screen interface
+css = """
+body, html { margin: 0; padding: 0; background: black; }
+.gradio-container { max-width: 100% !important; margin: 0 !important; padding: 1rem; background: black; }
+footer { display: none !important; }
+h1 { color: white; text-align: center; margin: 10px 0; }
+p { color: #aaa; text-align: center; }
 """
 
-with gr.Blocks() as demo:
-    gr.HTML(style_html)
-    gr.Markdown("<h1 style='text-align:center; color:white; margin:10px;'>🗑️ Waste Detector</h1>")
+js = """() => {
+    if (!window.location.search.includes('__theme=dark')) {
+        window.location.search = '__theme=dark';
+    }
+}"""
+
+with gr.Blocks(css=css, js=js, title="Waste Classifier") as demo:
+    gr.HTML("<h1>🗑️ Real-Time Waste Detector</h1>")
+    gr.Markdown("<p>Point camera at waste • Only recyclable/compostable/hazardous items are highlighted</p>")
+    
     camera = gr.Image(
         sources=["webcam"],
         streaming=True,
         type="pil",
         label="",
-        show_label=False,
-        interactive=True,
-        container=True 
+        height=640,
+        width="100%",
+        show_label=False
     )
-
+    
     camera.stream(
         fn=process_frame,
         inputs=camera,
         outputs=camera,
+        time_limit=999999,
         stream_every=0.1
     )
 
-# Start ngrok tunnel
-if NGROK_AUTHTOKEN == "33xxexsymaGWqjPUBCFfbP9Vv1J_4Jnu5AsEhGqv8xkgu4gm7":
-    print("ERROR: Please replace 'YOUR_NGROK_AUTHTOKEN_HERE' with your real ngrok authtoken!")
-else:
-    ngrok.set_auth_token(NGROK_AUTHTOKEN)
-    listener = ngrok.forward(7860, domain="your-stable-domain.ngrok-free.app")  # optional: use reserved domain
-    logger.info(f"Public URL (open this in browser/phone): {listener.url()}")
-
-# Launch the app
-demo.queue(max_size=20).launch(
-    server_name="0.0.0.0",
-    server_port=7860,
-    share=True  # we use ngrok instead
-)
+# Required for Render.com deployment
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 7860))
+    demo.queue(max_size=20).launch(
+        server_name="0.0.0.0",
+        server_port=port,
+        share=False
+    )
